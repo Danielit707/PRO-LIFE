@@ -17,6 +17,8 @@ jobs:
         run: docker compose config --quiet
       - name: Build and start services
         run: docker compose up --build --detach --wait
+      - name: Run backend unit tests
+        run: docker compose exec -T backend python -m unittest discover -s tests -v
       - name: Check backend endpoints
         run: |
           curl --fail --retry 10 --retry-delay 2 http://localhost:8000/

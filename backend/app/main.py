@@ -16,12 +16,24 @@ from sqlalchemy.orm import Session
 
 from .db import SessionLocal, init_db, ping_db, upsert_pdb_index, upsert_structure
 from .ml.pipeline import gnn_pipeline
-from .ml.sequence_model import SequenceRejuvenationModel, default_artifact_path, sequence_features
+from .ml.sequence_model import (
+    MIN_VALIDATION_PROTEINS,
+    VALIDATION_FRACTION,
+    VALIDATION_SEED,
+    SequenceRejuvenationModel,
+    default_artifact_path,
+    sequence_features,
+    split_examples_by_protein,
+    versioned_artifact_path,
+)
 from .models import ModelRun, PdbIndex, Prediction, Structure, TrainingExample
 
 RCSB_PDB_URL = "https://files.rcsb.org/download/{code}.pdb"
 PDB_ID_RE = re.compile(r"^[A-Za-z0-9]{4}$")
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
+RESEARCH_TRAINING_ENABLED = os.getenv(
+    "ENABLE_RESEARCH_TRAINING", "false"
+).strip().lower() in {"1", "true", "yes", "on"}
 
 
 class ProteinCoords(BaseModel):
@@ -133,8 +145,17 @@ def health() -> dict[str, Any]:
         "status": status,
         "engine": engine_ok,
         "database": db_ok,
+        "research_training_enabled": RESEARCH_TRAINING_ENABLED,
         "version": "0.1.0",
     }
+
+
+def require_research_training_enabled() -> None:
+    if not RESEARCH_TRAINING_ENABLED:
+        raise HTTPException(
+            status_code=403,
+            detail="Research training is disabled. Enable it only in a trusted local or research environment.",
+        )
 
 
 @app.post("/api/v1/geometry/centroid")
@@ -249,6 +270,7 @@ def gnn_infer(payload: GnnInferRequest) -> dict[str, Any]:
 
 @app.post("/api/v1/training/examples")
 def add_training_examples(payload: TrainingExamplesRequest) -> dict[str, Any]:
+    require_research_training_enabled()
     session = SessionLocal()
     try:
         for example in payload.examples:
@@ -272,25 +294,65 @@ def add_training_examples(payload: TrainingExamplesRequest) -> dict[str, Any]:
 
 @app.post("/api/v1/training/run")
 def run_training() -> dict[str, Any]:
+    require_research_training_enabled()
     session = SessionLocal()
     try:
         rows = session.query(TrainingExample).order_by(TrainingExample.id.asc()).all()
-        artifact_path = default_artifact_path()
+        examples = [
+            {
+                "protein_id": row.protein_id,
+                "sequence": row.sequence,
+                "outcome": row.outcome,
+                "toxicity": row.toxicity,
+                "evidence_quality": row.evidence_quality,
+            }
+            for row in rows
+        ]
         version = datetime.now(timezone.utc).strftime("baseline-%Y%m%d%H%M%S%f")
-        model = SequenceRejuvenationModel()
-        metrics = model.fit(
-            [
-                {
-                    "sequence": row.sequence,
-                    "outcome": row.outcome,
-                    "toxicity": row.toxicity,
-                    "evidence_quality": row.evidence_quality,
-                }
-                for row in rows
-            ],
-            version,
+        current_artifact_path = default_artifact_path()
+        artifact_path = versioned_artifact_path(version)
+        training_examples, validation_examples = split_examples_by_protein(
+            examples,
+            validation_fraction=VALIDATION_FRACTION,
+            seed=VALIDATION_SEED,
         )
+        training_proteins = {example["protein_id"] for example in training_examples}
+        validation_proteins = {example["protein_id"] for example in validation_examples}
+
+        validation: dict[str, Any] = {
+            "status": "unavailable",
+            "reason": "At least 3 distinct protein IDs are required for a protein-group holdout.",
+            "seed": VALIDATION_SEED,
+            "fraction": VALIDATION_FRACTION,
+            "training_protein_count": len(training_proteins),
+            "validation_protein_count": 0,
+            "training_example_count": len(training_examples),
+            "validation_example_count": 0,
+            "metrics": None,
+        }
+        if validation_examples:
+            evaluation_model = SequenceRejuvenationModel()
+            evaluation_model.fit(training_examples, version)
+            validation["status"] = (
+                "available"
+                if len(validation_proteins) >= MIN_VALIDATION_PROTEINS
+                else "limited"
+            )
+            validation["reason"] = (
+                None
+                if validation["status"] == "available"
+                else (
+                    f"Validation uses only {len(validation_proteins)} distinct protein IDs; "
+                    f"at least {MIN_VALIDATION_PROTEINS} are recommended for a less limited estimate."
+                )
+            )
+            validation["metrics"] = evaluation_model.evaluate(validation_examples)
+
+        model = SequenceRejuvenationModel()
+        metrics = model.fit(examples, version)
+        metrics["validation"] = validation
         model.save(artifact_path)
+        model.save(current_artifact_path)
         run = ModelRun(
             version=version,
             example_count=len(rows),
@@ -302,6 +364,7 @@ def run_training() -> dict[str, Any]:
         return {
             "version": version,
             "example_count": len(rows),
+            "protein_count": len({row.protein_id for row in rows}),
             "metrics": metrics,
             "artifact_path": str(artifact_path),
         }
@@ -332,6 +395,7 @@ def rank_candidates(payload: CandidateRankRequest) -> dict[str, Any]:
 @app.post("/api/v1/feedback")
 def add_experiment_feedback(payload: TrainingExampleInput) -> dict[str, Any]:
     """Record a reviewed experimental result for the next training run."""
+    require_research_training_enabled()
     session = SessionLocal()
     try:
         sequence_features(payload.sequence)

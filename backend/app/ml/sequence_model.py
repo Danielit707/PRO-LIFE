@@ -9,12 +9,41 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 from pathlib import Path
 from typing import Any
 
 AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
 HYDROPHOBIC = set("AVILMFWY")
 CHARGED = set("DEKR")
+VALIDATION_FRACTION = 0.2
+VALIDATION_SEED = 42
+MIN_VALIDATION_PROTEINS = 10
+
+
+def split_examples_by_protein(
+    examples: list[dict[str, Any]],
+    *,
+    validation_fraction: float = VALIDATION_FRACTION,
+    seed: int = VALIDATION_SEED,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if not 0.0 < validation_fraction < 1.0:
+        raise ValueError("validation_fraction must be between 0 and 1")
+
+    protein_ids = sorted({str(example["protein_id"]) for example in examples})
+    if len(protein_ids) < 3:
+        return list(examples), []
+
+    shuffled_ids = protein_ids.copy()
+    random.Random(seed).shuffle(shuffled_ids)
+    validation_count = min(
+        max(1, math.ceil(len(protein_ids) * validation_fraction)),
+        len(protein_ids) - 2,
+    )
+    validation_ids = set(shuffled_ids[:validation_count])
+    training = [example for example in examples if str(example["protein_id"]) not in validation_ids]
+    validation = [example for example in examples if str(example["protein_id"]) in validation_ids]
+    return training, validation
 
 
 def sequence_features(sequence: str) -> list[float]:
@@ -51,7 +80,40 @@ class SequenceRejuvenationModel:
         errors = [targets[i] - self._dot(self.weights, features[i]) for i in range(len(features))]
         self.residual = max(0.05, math.sqrt(sum(error * error for error in errors) / len(errors)))
         self.version = version
-        return {"training_rmse": round(self.residual, 6)}
+        outcome_metrics = self._regression_metrics(
+            targets,
+            [self._clamp(self._dot(self.weights, values)) for values in features],
+        )
+        toxicity_metrics = self._regression_metrics(
+            toxicity,
+            [self._clamp(self._dot(self.toxicity_weights, values)) for values in features],
+        )
+        return {
+            "training_rmse": round(self.residual, 6),
+            "training_outcome_mae": outcome_metrics["mae"],
+            "training_outcome_rmse": outcome_metrics["rmse"],
+            "training_toxicity_mae": toxicity_metrics["mae"],
+            "training_toxicity_rmse": toxicity_metrics["rmse"],
+        }
+
+    def evaluate(self, examples: list[dict[str, Any]]) -> dict[str, float]:
+        if not examples:
+            raise ValueError("at least one example is required for evaluation")
+        predictions = [self.predict(str(example["sequence"])) for example in examples]
+        outcome_metrics = self._regression_metrics(
+            [float(example["outcome"]) for example in examples],
+            [float(prediction["benefit_score"]) for prediction in predictions],
+        )
+        toxicity_metrics = self._regression_metrics(
+            [float(example.get("toxicity", 0.0)) for example in examples],
+            [float(prediction["toxicity_risk"]) for prediction in predictions],
+        )
+        return {
+            "outcome_mae": outcome_metrics["mae"],
+            "outcome_rmse": outcome_metrics["rmse"],
+            "toxicity_mae": toxicity_metrics["mae"],
+            "toxicity_rmse": toxicity_metrics["rmse"],
+        }
 
     def predict(self, sequence: str) -> dict[str, float | str]:
         if not self.weights or not self.version:
@@ -115,9 +177,24 @@ class SequenceRejuvenationModel:
     def _clamp(value: float) -> float:
         return max(0.0, min(1.0, value))
 
+    @staticmethod
+    def _regression_metrics(actual: list[float], predicted: list[float]) -> dict[str, float]:
+        if not actual or len(actual) != len(predicted):
+            raise ValueError("actual and predicted values must have the same nonzero length")
+        errors = [target - prediction for target, prediction in zip(actual, predicted)]
+        return {
+            "mae": round(sum(abs(error) for error in errors) / len(errors), 6),
+            "rmse": round(math.sqrt(sum(error * error for error in errors) / len(errors)), 6),
+        }
+
 
 def default_artifact_path() -> Path:
     configured_dir = os.getenv("MODEL_DIR")
     if configured_dir:
         return Path(configured_dir) / "rejuvenation-baseline.json"
     return Path(__file__).resolve().parents[2] / "models" / "rejuvenation-baseline.json"
+
+
+def versioned_artifact_path(version: str) -> Path:
+    current_path = default_artifact_path()
+    return current_path.with_name(f"{current_path.stem}-{version}{current_path.suffix}")

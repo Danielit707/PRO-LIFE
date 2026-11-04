@@ -15,8 +15,10 @@ services:
       - "8000:8000"
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://admin:secretpassword@postgres:5432/pro_life}
+      ENABLE_RESEARCH_TRAINING: ${ENABLE_RESEARCH_TRAINING:-false}
     volumes:
       - ./engine_cpp:/app/engine_cpp
+      - modeldata:/app/backend/models
     depends_on:
       postgres:
         condition: service_healthy
@@ -40,3 +42,4 @@ services:
 
 volumes:
   pgdata:
+  modeldata:

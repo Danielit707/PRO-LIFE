@@ -4,25 +4,30 @@ import { Viewport3D } from '../components/viewport3D';
 import { MetricsOverview } from '../components/metricsOverview';
 import { CoordinateInput } from '../components/coordinateInput';
 import { ApiInspector } from '../components/apiInspector';
+import { MLWorkbench } from '../components/mlWorkbench';
 import { AtomRecord, GeometryAnalysis } from '../types';
 import { SAMPLE_STRUCTURES } from '../data/samples';
-import { Activity, Layers, Cpu } from 'lucide-react';
+import { Cpu } from 'lucide-react';
 
 export const App: React.FC = () => {
   const [serverStatus, setServerStatus] = useState<'connected' | 'checking' | 'error'>('checking');
+  const [researchTrainingEnabled, setResearchTrainingEnabled] = useState(false);
   const [coordinates, setCoordinates] = useState<number[][]>([]);
   const [sourceTitle, setSourceTitle] = useState<string>('Synthetic Alpha Helix');
   const [atoms, setAtoms] = useState<AtomRecord[] | undefined>(undefined);
   const [analysis, setAnalysis] = useState<GeometryAnalysis | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [computeTimeMs, setComputeTimeMs] = useState<number | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [isApiInspectorOpen, setIsApiInspectorOpen] = useState<boolean>(false);
 
   useEffect(() => {
     fetch('/api/v1/health')
-      .then((res) => {
-        if (res.ok) setServerStatus('connected');
-        else setServerStatus('error');
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`Health check failed with HTTP ${res.status}.`);
+        const data: { research_training_enabled?: boolean } = await res.json();
+        setResearchTrainingEnabled(data.research_training_enabled === true);
+        setServerStatus('connected');
       })
       .catch(() => setServerStatus('error'));
   }, []);
@@ -30,6 +35,9 @@ export const App: React.FC = () => {
   const calculateGeometry = async (coords: number[][]) => {
     if (!coords || coords.length === 0) return;
     setIsLoading(true);
+    setAnalysisError(null);
+    setAnalysis(null);
+    setComputeTimeMs(null);
     const start = performance.now();
 
     try {
@@ -40,48 +48,23 @@ export const App: React.FC = () => {
       });
 
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+        const errorBody = await res.json().catch(() => null);
+        throw new Error(
+          typeof errorBody?.detail === 'string'
+            ? errorBody.detail
+            : `Geometry analysis failed with HTTP ${res.status}.`
+        );
       }
 
       const data: GeometryAnalysis = await res.json();
       const end = performance.now();
       setAnalysis(data);
       setComputeTimeMs(Math.round((end - start) * 100) / 100);
-    } catch {
-      const n = coords.length;
-      let x = 0, y = 0, z = 0;
-      let minX = Infinity, minY = Infinity, minZ = Infinity;
-      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-      for (const pt of coords) {
-        x += pt[0]; y += pt[1]; z += pt[2];
-        if (pt[0] < minX) minX = pt[0]; if (pt[0] > maxX) maxX = pt[0];
-        if (pt[1] < minY) minY = pt[1]; if (pt[1] > maxY) maxY = pt[1];
-        if (pt[2] < minZ) minZ = pt[2]; if (pt[2] > maxZ) maxZ = pt[2];
-      }
-      const cx = x / n;
-      const cy = y / n;
-      const cz = z / n;
-      let sumSq = 0;
-      let maxDist = 0;
-      for (const pt of coords) {
-        const d2 = (pt[0] - cx) ** 2 + (pt[1] - cy) ** 2 + (pt[2] - cz) ** 2;
-        sumSq += d2;
-        const d = Math.sqrt(d2);
-        if (d > maxDist) maxDist = d;
-      }
-      setAnalysis({
-        centroid: [cx, cy, cz],
-        count: n,
-        radiusOfGyration: Math.sqrt(sumSq / n),
-        maxDistanceFromCentroid: maxDist,
-        boundingBox: {
-          min: [minX, minY, minZ],
-          max: [maxX, maxY, maxZ],
-          dimensions: [maxX - minX, maxY - minY, maxZ - minZ],
-        },
-      });
-      const end = performance.now();
-      setComputeTimeMs(Math.round((end - start) * 100) / 100);
+    } catch (requestError) {
+      setAnalysisError(
+        requestError instanceof Error ? requestError.message : 'Geometry analysis failed.'
+      );
+      setServerStatus('error');
     } finally {
       setIsLoading(false);
     }
@@ -115,6 +98,11 @@ export const App: React.FC = () => {
       />
 
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 flex flex-col gap-6">
+        {analysisError && (
+          <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-950/30 p-4 text-sm text-rose-200">
+            Geometry analysis failed: {analysisError}
+          </div>
+        )}
         <div id="structure-status-bar" className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-2xl bg-slate-900/60 border border-slate-800">
           <div className="flex items-center space-x-3">
             <div className="p-2 rounded-xl bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">
@@ -167,6 +155,8 @@ export const App: React.FC = () => {
             />
           </div>
         </div>
+
+        <MLWorkbench trainingEnabled={researchTrainingEnabled} />
       </main>
 
       <ApiInspector

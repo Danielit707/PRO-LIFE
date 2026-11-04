@@ -30,6 +30,9 @@ The current application provides:
   - `ranking_score`: a combined ranking value.
 - An initial feedback/training workflow for adding reviewed experimental results,
   retraining the baseline, and ranking supplied candidate sequences.
+- A browser-based sequence workbench for candidate ranking and model-run
+  evaluation history, with local-only training controls protected by a disabled-
+  by-default backend feature flag.
 
 The current sequence model is intentionally simple. It uses amino-acid
 composition, sequence length, hydrophobic fraction, and charged-residue fraction.
@@ -213,8 +216,26 @@ The model does not silently update after a prediction. New evidence is stored,
 and a separate training run creates a new versioned artifact. This is safer and
 more reproducible than changing production weights immediately after one report.
 
-The current model artifact is written under `backend/models/`, or under the
-directory configured by `MODEL_DIR`.
+Each training run writes an immutable versioned artifact under
+`backend/models/`; the active model is also updated at
+`rejuvenation-baseline.json`. Docker Compose mounts this directory as the
+`modeldata` named volume so active and versioned artifacts survive container
+recreation. Set `MODEL_DIR` to use a different artifact directory.
+
+Each training run uses a deterministic 80/20 holdout grouped by protein ID when
+at least three distinct proteins are available. This prevents examples for one
+protein from appearing in both training and validation. The saved model is
+retrained on all submitted examples after evaluation. Run records include
+training and validation MAE/RMSE for outcome and toxicity, the split seed,
+protein/example counts, and a validation status. Fewer than three distinct
+proteins disables holdout evaluation; fewer than ten validation proteins marks
+the evaluation as limited. Even larger holdouts are exploratory and do not
+establish biological validity.
+
+For example, `POST /api/v1/training/run` returns training metrics and a
+`metrics.validation` object containing its status, split details, and held-out
+metrics. The same object is stored in the model-run record and returned by
+`GET /api/v1/training/runs`.
 
 ### Current limitations of the learning API
 
@@ -348,6 +369,14 @@ Use the pooled connection string for the application and retain Neon’s
 name, username, and password; treat it as a secret. Keep `.env` untracked and
 never paste the URL or password into issues, commits, or chat. The separate
 Neon AI Gateway credential is not a PostgreSQL database credential.
+
+Research-data writes and model training are disabled by default through
+`ENABLE_RESEARCH_TRAINING`. For trusted local experimentation only, set it to
+`true` in the Compose environment (for example, in your ignored `.env.local`
+file and start with `docker compose --env-file .env.local up --build`). The
+feature flag is enforced by the backend on example, feedback, and training
+write routes; it is not authentication. Never enable it on a publicly reachable
+deployment until authentication and authorization are implemented.
 
 GitHub Actions runs a Docker Compose smoke test on pushes and pull requests,
 including checks of the backend root and health endpoints.
