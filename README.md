@@ -2,10 +2,11 @@
 
 ![PRO-LIFE main interface](images/main_section.png)
 
-PRO-LIFE is a research-oriented protein analysis platform. Its long-term purpose
-is to analyze protein structures and sequences, estimate their potential
-relationship to rejuvenation-related outcomes, and eventually suggest promising
-proteins or candidates from known biological information and learned patterns.
+PRO-LIFE is an early research prototype for organizing protein evidence and
+estimating potential rejuvenation-related outcomes. The intended product will
+use known protein data and reviewed experimental feedback to help researchers
+prioritize candidate proteins. Its planned learning design separates evidence
+available to everyone from private laboratory feedback.
 
 The project is an exploratory decision-support system, not a medical device and
 not evidence that a protein can rejuvenate an organism. Model scores are
@@ -28,16 +29,70 @@ The current application provides:
   - `toxicity_risk`: estimated toxicity-related risk.
   - `uncertainty`: an estimate of model uncertainty.
   - `ranking_score`: a combined ranking value.
-- An initial feedback/training workflow for adding reviewed experimental results,
-  retraining the baseline, and ranking supplied candidate sequences.
+- An initial feedback/training workflow for adding experimental example data,
+  retraining the baseline, and ranking supplied candidate sequences. The app
+  does not verify or approve submitted evidence.
 - A browser-based sequence workbench for candidate ranking and model-run
-  evaluation history, with local-only training controls protected by a disabled-
-  by-default backend feature flag.
+  evaluation history, with training and data-write routes disabled by default
+  behind a backend feature flag.
 
 The current sequence model is intentionally simple. It uses amino-acid
 composition, sequence length, hydrophobic fraction, and charged-residue fraction.
 It is designed to make the training process inspectable and replaceable, not to
 serve as a validated biological predictor.
+
+## Product vision and data boundaries
+
+The planned public product is a **prediction service**, not a public feedback
+submission platform. It will make predictions from a released public model
+trained on known protein data and publicly available laboratory results that
+have been curated and reviewed before inclusion:
+
+```text
+Known protein data + publicly released lab results
+                         |
+              Curate, review, version
+                         |
+                         v
+                 Public dataset/model
+                         |
+             +-----------+-----------+
+             |                       |
+             v                       v
+      Public user submits       Public model version,
+      candidate sequence        score and uncertainty
+```
+
+Public users can request predictions; they do not submit experimental feedback
+to the public service. Publicly available lab results enter only through a
+curated dataset/model release, with source provenance and review—not as
+automatic online learning.
+
+The separate future laboratory product may provide predictions based on the
+public model plus that laboratory's own private feedback:
+
+```text
+Released public model + one lab's private feedback
+                         |
+                         v
+              Lab-specific prediction
+
+Private data and derived model artifacts stay within that lab by default.
+They never train the public model or appear to another lab unless there is
+explicit authorization and an independently reviewed sharing process.
+```
+
+Lab signup alone is not sufficient to establish that a user represents a real
+laboratory. Private workspaces therefore require a future identity-verification
+and authorization design before private research data is accepted.
+
+These are **product requirements, not features currently delivered**. The
+current schema has no laboratory identity, tenant boundary, visibility or
+consent status. It uses one shared `training_examples` table and one active
+model artifact. The disabled-by-default research-write flag is not
+authentication, authorization, privacy isolation, or a public dataset release
+process. Do not put confidential laboratory data in this prototype or expose
+its write endpoints publicly.
 
 ## Architecture
 
@@ -274,28 +329,68 @@ A controlled training job creates a candidate model
 Metrics and review approve or reject promotion
 ```
 
-## Future protein suggestion system
+## Prediction and model approach
 
-The long-term goal is to suggest proteins or sequences based on known information
-and learned patterns. The intended workflow is:
+The project does not yet have a validated scientific or ML architecture for its
+long-term goals. A transparent sequence baseline is currently implemented so
+the evidence, training, and evaluation workflow can be exercised. A graph neural
+network is one possible future model, not a requirement already established by
+the code or by validation results.
+
+### What exists today
+
+- **Sequence baseline:** `backend/app/ml/sequence_model.py` converts a sequence
+  into amino-acid composition, length, hydrophobic fraction, and charged
+  fraction. It fits linear models for outcome and toxicity. The training code
+  supports a protein-group holdout, but the schema and endpoints are currently
+  shared across all users.
+- **Graph construction stub:** `backend/app/ml/pipeline.py` regards each input
+  coordinate as a node and connects pairs within an 8 Å distance cutoff. It
+  reports graph statistics; it does not train a graph model or make a GNN
+  prediction.
+- **Neural networks:** PyTorch and PyTorch Geometric are listed as optional
+  dependencies in `backend/requirements-ml.txt`, but no trained neural network,
+  learned protein embedding, or GNN weights are implemented or loaded.
+
+### Where a graph model could fit
+
+A future structure-aware model could represent a protein as a graph: nodes
+could represent residues (or atoms), and edges could represent sequence
+neighborhoods or spatial contacts. Node and edge features would need to be
+defined from data that is actually available—for example, amino-acid identity,
+structure-derived geometry, and experimentally measured epigenetic marks or
+states if those become part of the project's evidence.
+
+A GNN could then learn from relationships between local protein structure and
+reviewed experimental outcomes. It should be compared against simpler sequence
+and structure baselines on the same protein-separated validation splits. It is
+worth adopting only if there is sufficient appropriate data, a well-defined
+prediction target, and reproducible evidence that it improves held-out
+performance. A 3D contact graph alone does not model epigenetics.
+
+The phrase **“mitigation of molecular entropy” is not currently an implemented
+objective or measured outcome**. Before making it part of a model claim, define
+what kind of entropy is meant, how it is measured from an assay or structure,
+and how a predicted change would be validated experimentally. Until then, the
+implemented target is only the supplied rejuvenation-related outcome and
+toxicity labels—not entropy reduction.
+
+## Intended public evidence-to-prediction workflow
+
+The planned public workflow is:
 
 ```text
-Known literature, curated databases, and approved experiments
+Known protein data + publicly released lab results
+        |
+        | Curated, reviewed, and versioned by maintainers
+        v
+Released public dataset and model
         |
         v
-Normalized evidence and provenance
+Public user submits candidate sequence
         |
         v
-Sequence and structure features
-        |
-        v
-Candidate generation
-        |
-        v
-Benefit, toxicity, uncertainty, and novelty scoring
-        |
-        v
-Human review and experimental prioritization
+Prediction with model/dataset version and uncertainty
 ```
 
 Candidate suggestions should include explanations such as:
@@ -308,13 +403,19 @@ Candidate suggestions should include explanations such as:
 - The model and dataset versions used.
 
 The current `/api/v1/candidates/rank` endpoint only ranks candidates supplied by
-the caller. It does not yet discover new proteins automatically. Candidate
-generation, external database ingestion, embeddings, structure-aware learning,
-and human approval are future work.
+the caller. It does not yet discover new proteins automatically. It currently
+uses the one active local model artifact; a first-time deployment has no
+scientifically trained public artifact unless one is supplied. Candidate
+generation, curated public data ingestion, and reproducible public model
+releases are future work.
 
-The repository also contains a graph pipeline stub at
-`backend/app/ml/pipeline.py`. It can construct a distance graph from coordinates,
-but it does not currently load trained PyTorch Geometric weights.
+Implementing this workflow safely will require authenticated laboratory
+workspaces, tenant-scoped evidence and predictions, explicit sharing consent,
+review and provenance records, isolated public and lab-specific datasets and
+model versions, and tests that prove one lab cannot access or influence another
+lab's private data. Until that exists, the public service should remain
+prediction-only and laboratory-private feedback must not be collected by this
+application.
 
 ## Native engine
 
@@ -417,13 +518,21 @@ reviewed before it is allowed to influence a future model version.
 
 ## Development roadmap
 
-1. Add authentication, researcher roles, reviewer approval, and audit logging.
-2. Add a pending/approved/rejected evidence lifecycle.
-3. Add dataset and model version management with rollback.
-4. Add tests for geometry, PDB parsing, training, ranking, and feedback.
-5. Replace the baseline sequence features with validated sequence embeddings.
-6. Add structure-aware models using the coordinate graph pipeline.
-7. Add curated literature and biological database ingestion.
-8. Implement explainable candidate generation and suggestion.
-9. Add uncertainty, out-of-distribution, toxicity, and novelty safeguards.
-10. Add a human-reviewed experiment planning workflow.
+1. Define measurable rejuvenation-related outcome labels, assay normalization,
+   evidence quality, and data provenance with scientific collaborators.
+2. Add authentication, laboratory workspaces, roles, and audit logging.
+3. Implement tenant-scoped private evidence and explicit, reviewed sharing
+   consent; test cross-lab data and model isolation.
+4. Version public and lab-specific datasets and models, with reproducible
+   training, rollback, and promotion.
+5. Build curated public evidence ingestion with source provenance and review.
+6. Compare the current sequence baseline with suitable sequence embeddings and
+   structure-aware models on the same protein-separated evaluation.
+7. Implement and validate a GNN only if the graph features, sample size, and
+   held-out results justify it.
+8. Define and measure any molecular-entropy objective before claiming entropy
+   mitigation.
+9. Add explainable candidate generation, uncertainty, out-of-distribution,
+   toxicity, and novelty safeguards.
+10. Add a human-reviewed experimental prioritization workflow and prospective
+    validation.

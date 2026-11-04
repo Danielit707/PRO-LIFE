@@ -315,20 +315,15 @@ export const MLWorkbench: React.FC<MLWorkbenchProps> = ({ trainingEnabled }) => 
           )}
         </div>
 
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-          <div className="mb-4 flex items-center gap-2">
-            <FlaskConical className="h-4 w-4 text-purple-300" />
-            <h3 className="font-semibold text-slate-100">Add reviewed training example</h3>
-          </div>
-          <p className="mb-4 text-xs text-slate-400">
-            The app stores this example directly; it does not provide a reviewer-approval workflow.
-            Submit only evidence you have independently reviewed.
-          </p>
-          {!trainingEnabled && (
-            <p className="mb-4 rounded-lg border border-slate-700 bg-slate-950/60 p-3 text-xs text-slate-400">
-              Training is disabled by the backend. Set <code>ENABLE_RESEARCH_TRAINING=true</code> only in a trusted local or research environment.
+        {trainingEnabled && (
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
+            <div className="mb-4 flex items-center gap-2">
+              <FlaskConical className="h-4 w-4 text-purple-300" />
+              <h3 className="font-semibold text-slate-100">Local research model maintenance</h3>
+            </div>
+            <p className="mb-4 text-xs text-slate-400">
+              This local-only form stores examples directly; it does not provide laboratory identity verification or reviewer approval. Never use it for private lab data or on a public deployment.
             </p>
-          )}
           <form onSubmit={saveTrainingExample} className="grid gap-3 sm:grid-cols-2">
             <label className="space-y-1 text-xs text-slate-400">
               Protein ID
@@ -375,7 +370,8 @@ export const MLWorkbench: React.FC<MLWorkbenchProps> = ({ trainingEnabled }) => 
             <BrainCircuit className="h-4 w-4" />
             {isTraining ? 'Training…' : 'Train model explicitly'}
           </button>
-        </div>
+          </div>
+        )}
       </div>
 
       <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
@@ -392,7 +388,7 @@ export const MLWorkbench: React.FC<MLWorkbenchProps> = ({ trainingEnabled }) => 
         {isLoadingRuns ? (
           <p className="text-sm text-slate-400">Loading training runs…</p>
         ) : runs.length === 0 ? (
-          <p className="text-sm text-slate-400">No model runs yet. Add reviewed examples and train a model in the local research environment.</p>
+          <p className="text-sm text-slate-400">No model runs are recorded. Public predictions require a released, scientifically trained model artifact.</p>
         ) : (
           <div className="space-y-3">
             {runs.map((run) => {
