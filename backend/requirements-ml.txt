@@ -1,3 +1,3 @@
-# Optional model backends. The dependency-free baseline is available without these.
-torch
-torch-geometric
+# Optional PyTorch runtime for the native residue-contact message-passing GNN.
+--index-url https://download.pytorch.org/whl/cpu
+torch>=2.1

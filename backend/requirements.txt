@@ -3,8 +3,10 @@ uvicorn[standard]
 httpx
 pydantic
 sqlalchemy
+alembic
 psycopg2-binary
 pybind11
 setuptools
 wheel
 python-dotenv
+neo4j>=5.20,<6

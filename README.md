@@ -35,11 +35,23 @@ The current application provides:
 - A browser-based sequence workbench for candidate ranking and model-run
   evaluation history, with training and data-write routes disabled by default
   behind a backend feature flag.
+- A separate endpoint-typed public-evidence record schema that retains
+  measurement context and source provenance; imports are drafts and do not
+  feed either model automatically.
+- A GEO GSE287646 importer for GDF11-treated and control mesenchymal stem-cell
+  RNA-seq marker evidence; these transcript measurements are not proof of
+  rejuvenation and are not enough to train a general protein model.
+- An optional residue-contact GNN implementation with sequence-aligned
+  C-alpha inputs, protein-group holdout evaluation, and explicit unavailable
+  behavior until a compatible trained artifact exists.
 
 The current sequence model is intentionally simple. It uses amino-acid
 composition, sequence length, hydrophobic fraction, and charged-residue fraction.
 It is designed to make the training process inspectable and replaceable, not to
 serve as a validated biological predictor.
+
+The biological targets and public datasets described below are research
+directions, not current model inputs or outputs.
 
 ## Product vision and data boundaries
 
@@ -87,12 +99,13 @@ laboratory. Private workspaces therefore require a future identity-verification
 and authorization design before private research data is accepted.
 
 These are **product requirements, not features currently delivered**. The
-current schema has no laboratory identity, tenant boundary, visibility or
-consent status. It uses one shared `training_examples` table and one active
-model artifact. The disabled-by-default research-write flag is not
-authentication, authorization, privacy isolation, or a public dataset release
-process. Do not put confidential laboratory data in this prototype or expose
-its write endpoints publicly.
+current schema has no laboratory identity, tenant boundary, or consent model.
+It uses one shared `training_examples` table and one active model artifact.
+Curated public evidence is stored separately in `evidence_records`; that table
+does not provide private lab separation and is not connected to training. The
+disabled-by-default research-write flag is not authentication, authorization,
+privacy isolation, or a public dataset release process. Do not put confidential
+laboratory data in this prototype or expose its write endpoints publicly.
 
 ## Architecture
 
@@ -109,6 +122,8 @@ Backend container (:8000)
   |
   +-- FastAPI routes and Pydantic validation
   +-- SQLAlchemy/PostgreSQL persistence
+  +-- Curated evidence records, separate from model training examples
+  +-- Research-only Neo4j graph import and study-context benchmark
   +-- HTTPX requests to RCSB PDB
   +-- Python binding to the C++ engine
   |
@@ -116,6 +131,8 @@ Backend container (:8000)
 C++/pybind11 geometry and PDB engine
 
 PostgreSQL container (:5432)
+
+Neo4j container (:7474 browser, :7687 Bolt; localhost-only ports)
 ```
 
 ## Repository layout
@@ -256,6 +273,213 @@ POST /api/v1/feedback
 GET  /api/v1/training/runs
 ```
 
+### Structure GNN
+
+The optional GNN uses one residue node per amino acid, one-hot amino-acid
+features, sequence-neighbor and 8 Å C-alpha contact edges, and radial-basis
+distance features. Message passing and graph-level pooling are implemented in
+native PyTorch; PyTorch Geometric is not required. Inputs must provide a
+sequence and exactly one finite C-alpha coordinate per residue.
+
+An inference request has this shape:
+
+```json
+{
+  "sequence": "ACD",
+  "coordinates": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 1.0, 0.0]],
+  "coordinate_type": "c_alpha"
+}
+```
+
+```text
+GET  /api/v1/gnn/status
+POST /api/v1/gnn/infer
+POST /api/v1/gnn/train
+```
+
+Inference returns `503` when no compatible trained artifact exists; it never
+falls back to the sequence baseline or produces a synthetic prediction. GNN
+training is separately gated by `ENABLE_RESEARCH_TRAINING=true`, requires one
+endpoint and unit per request, source/study accessions for every example, and
+at least ten distinct proteins and three independent study/protein groups.
+Evaluation holds out entire connected groups before final training; examples
+sharing either a protein or a study are kept in the same partition. The
+endpoint is a research scaffold, not authenticated or scientifically
+validated. GSE287646 cannot satisfy its training-data requirements because it
+contains only one treated protein and no structure-aligned protein-level
+labels.
+
+The GNN training route accepts the curated labels, sequences, and C-alpha
+coordinates in the request; it does not train directly from `evidence_records`.
+Those records remain drafts and lack the structure-linked, multi-protein labels
+needed for responsible training. Automatically connecting evidence releases to
+GNN training is future work after data compatibility and review rules exist.
+
+### Curated evidence foundation
+
+The `evidence_records` table preserves each measurement as its own typed record
+instead of collapsing clocks, markers, affinity, omics, and lifespan into one
+outcome score. Records include an endpoint name, measured value and unit,
+optional uncertainty, organism/tissue/cell context, assay and treatment
+details, source URL/accession/license, and retrieval time. Endpoint types are
+`epigenetic_clock_delta`, `senescence_marker`, `binding_affinity`,
+`omics_response`, `lifespan_healthspan`, and `other`.
+
+`POST /api/v1/evidence/import` accepts batches of up to 250 JSON records and
+stores them with `review_status: "draft"`; callers cannot set review or release
+status. It is disabled unless `ENABLE_RESEARCH_TRAINING=true`, which is only a
+local/research feature gate, not authentication. `GET /api/v1/evidence` returns only records explicitly marked `released` with a
+dataset version and release timestamp. Optional `endpoint_type`, `protein_id`,
+and `limit` query parameters filter that public view. There is intentionally no
+public review/promotion route; controlled curation must review provenance,
+endpoint semantics, data reuse terms, and study context before release.
+
+The evidence table has a versioned Alembic migration, applied at backend
+startup; `create_all` remains in place for the existing tables. The migration
+also recognizes a table already created by an earlier prototype startup.
+Imported evidence remains separate from `training_examples` and does not
+affect candidate predictions.
+
+#### First treatment-linked evidence candidate: GEO GSE287646
+
+`backend/scripts/import_geo_gdf11_senescence.py` retrieves the sample metadata
+and featureCounts matrix for
+[GSE287646](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE287646), a
+GDF11-treatment study in human mesenchymal stem cells. It prepares 80
+sample-level marker records (five genes across 16 samples): untreated, GDF11,
+mitomycin-C senescence induction, and mitomycin-C plus GDF11, with four
+biological replicates per group. The records cover `CDKN1A`, `CDKN2A`,
+`CDKN2B`, `IL6`, and `CXCL8`. GEO sample accessions are mapped to matrix
+columns through each sample's library-name metadata; import validation checks
+the complete mapping, marker IDs, counts, and normalized values.
+
+The importer computes DESeq2-style median-of-ratios size factors from the
+featureCounts matrix and stores normalized counts. It does **not** run DESeq2
+differential-expression analysis or calculate treatment-effect deltas or
+statistical significance. These are transcript-level measurements, not
+p16/p21 protein assays or definitive evidence of functional rejuvenation. The
+study contains only one intervention protein (GDF11), so it cannot train a
+general protein-effect predictor or a structure GNN. The associated article
+(DOI `10.1186/s13104-025-07262-8`) is CC BY 4.0; the GEO series has no separate
+dataset license statement. All imported records remain drafts pending source,
+assay, and reuse review.
+
+Prepare and inspect the payload without changing the database:
+
+```powershell
+docker compose exec -T backend python scripts/import_geo_gdf11_senescence.py --output /tmp/gse287646-evidence.json
+```
+
+In a trusted local/research environment only, submit the payload to the
+evidence-import route. That route requires `ENABLE_RESEARCH_TRAINING=true` and
+stores every record as a draft; it is not suitable for a publicly reachable
+deployment:
+
+```powershell
+docker compose exec -T backend python scripts/import_geo_gdf11_senescence.py --submit
+```
+
+The previous `GSE332751` importer remains available as a **replicative
+senescence reference only**. It is not a protein-treatment dataset. Neither
+dataset is automatically released, used for training, or used in candidate
+ranking. Public evidence reads include only explicitly reviewed and versioned
+records.
+
+##### Exploratory Neo4j benchmark (not a public efficacy score)
+
+The Compose stack includes Neo4j. The research-only script
+`backend/scripts/benchmark_gdf11_graph.py` projects GSE287646's study, sample,
+condition, intervention, marker, and measurement relationships into Neo4j. It
+then compares:
+
+- **Baseline:** training-set mean for each marker.
+- **Neo4j graph:** mean of the other training samples connected to the same
+  study condition and marker.
+
+Both use leave-one-sample-out evaluation: every marker value belonging to the
+held-out sample is excluded from that fold. The script prints MAE/RMSE,
+percentage change versus baseline, per-marker metrics, and held-out predictions.
+This tests whether treatment-context neighbors help predict **replicate marker
+transcript abundance within this study**. It does not predict rejuvenation
+potential, compare different intervention proteins, or establish out-of-study
+performance. It is a transparent graph-neighbor baseline, not a trained GNN.
+Source records remain drafts; the benchmark does not release them or expose a
+public prediction endpoint.
+
+Run it locally after the draft GSE287646 records have been imported:
+
+```powershell
+docker compose up --build -d backend neo4j
+docker compose exec -T backend python -m scripts.benchmark_gdf11_graph
+```
+
+The frontend's **Neo4j graph benchmark** panel runs the same evaluation through
+`POST /api/v1/research/gdf11/benchmark` and displays the aggregate and
+per-marker results. Each run refreshes the Neo4j projection from the current
+PostgreSQL evidence records before querying graph neighbors.
+
+Neo4j's browser and Bolt ports bind to localhost. The Compose `graphdata` volume
+persists the bundled Neo4j database across container restarts and rebuilds.
+The benchmark does not store proteins' sequences or structures in Neo4j: the
+current graph has a GDF11 intervention node linked to study samples, plus
+condition, marker, and measurement nodes. PostgreSQL remains the source of the
+evidence records; each benchmark run projects those records into Neo4j.
+
+The Neo4j Browser is a separate application and asks for Neo4j credentials. For
+the bundled service, the username is `neo4j` and the password is
+`NEO4J_PASSWORD` in your ignored `.env` file (default:
+`local-development-only`). Neo4j only uses `NEO4J_AUTH` when initializing a
+new data volume. If the volume already existed when you changed `.env`, its
+stored password is unchanged; use the password set when that volume was first
+initialized. Do not remove the `graphdata` volume to change credentials, since
+that would delete its graph data.
+
+You can instead connect the backend to a Neo4j instance you manage. Copy
+`.env.example` to `.env`, then set:
+
+- `NEO4J_URI`: for Neo4j installed on the same Windows machine as Docker, use
+  `bolt://host.docker.internal:7687`; for Aura, use its `neo4j+s://...` URI.
+- `NEO4J_USER`, `NEO4J_PASSWORD`, and `NEO4J_DATABASE`: credentials and database
+  name for that instance.
+- `NEO4J_BROWSER_URL`: your local Neo4j Browser URL or the browser/console URL
+  for your hosted instance. The frontend's **Open Neo4j Browser** link uses it.
+
+If your locally installed Neo4j already uses ports 7474 and 7687, avoid a port
+collision with the bundled container by changing `NEO4J_BROWSER_PORT` and
+`NEO4J_BOLT_PORT` in `.env` to unused host ports (for example 7475 and 7688).
+The app's `NEO4J_URI` should still point to your installed instance at
+`bolt://host.docker.internal:7687`, and `NEO4J_BROWSER_URL` should point to its
+Browser at `http://localhost:7474`.
+
+Restart the app after editing `.env` with `docker compose up -d --build`.
+Credentials stay in the backend environment; the frontend only links to the
+Browser and calls the backend API. It does not connect to Bolt directly. For a
+locally installed Neo4j, keep its database service running and its Bolt port
+reachable from Docker. Its own configured database storage keeps the data
+persistent; the Compose `graphdata` volume applies only to the bundled service.
+Never expose Neo4j ports or credentials to a public network.
+
+Neo4j is the graph database, not the GNN training engine. To train a GNN later,
+we need curated, structure-linked protein outcomes across multiple proteins and
+independent studies. The pipeline would load graph-derived examples/features
+from Neo4j into a trainable ML model, then evaluate on held-out proteins or
+studies. Current GSE287646 data has one intervention protein and transcript
+marker outcomes, so it cannot responsibly train or validate the desired
+protein-rejuvenation GNN. The current benchmark is not suitable for public or
+clinical use.
+
+An initial run on the imported records evaluated 80 measurements from 16
+samples. Pooled MAE was 54,555.66 for the per-marker mean baseline and
+22,443.66 for the Neo4j condition-neighbor predictor (58.86% lower); pooled
+RMSE fell from 91,257.17 to 58,995.87 (35.35% lower). The macro-average
+per-marker improvement was 42.67% MAE and 27.90% RMSE; CDKN2A was worse with
+the graph predictor (20.99% higher MAE). These are median-ratio normalized
+RNA-count units.
+Pooled scores are dominated by high-count markers, so the script also reports
+per-marker results and the macro-average. This small, single-study result is
+not independent validation or evidence of improved protein/rejuvenation
+prediction; rerun the script to refresh metrics from the current database.
+
 Training examples contain:
 
 - Protein identifier
@@ -331,11 +555,11 @@ Metrics and review approve or reject promotion
 
 ## Prediction and model approach
 
-The project does not yet have a validated scientific or ML architecture for its
-long-term goals. A transparent sequence baseline is currently implemented so
-the evidence, training, and evaluation workflow can be exercised. A graph neural
-network is one possible future model, not a requirement already established by
-the code or by validation results.
+The project does not yet have a validated scientific or ML architecture for
+its long-term goals. A transparent sequence baseline is implemented for
+workflow experiments, and an optional structure-GNN scaffold is now
+implemented. Neither model is scientifically validated or supported by a
+sufficient curated training dataset.
 
 ### What exists today
 
@@ -344,36 +568,87 @@ the code or by validation results.
   fraction. It fits linear models for outcome and toxicity. The training code
   supports a protein-group holdout, but the schema and endpoints are currently
   shared across all users.
-- **Graph construction stub:** `backend/app/ml/pipeline.py` regards each input
-  coordinate as a node and connects pairs within an 8 Å distance cutoff. It
-  reports graph statistics; it does not train a graph model or make a GNN
-  prediction.
-- **Neural networks:** PyTorch and PyTorch Geometric are listed as optional
-  dependencies in `backend/requirements-ml.txt`, but no trained neural network,
-  learned protein embedding, or GNN weights are implemented or loaded.
+- **Residue-contact GNN scaffold:** `backend/app/ml/pipeline.py` validates
+  sequence-aligned per-residue C-alpha coordinates and constructs spatial
+  contact plus sequential edges. `backend/app/ml/gnn_model.py` implements
+  amino-acid node features, radial distance features, message passing,
+  protein-group holdout evaluation, versioned artifacts, and inference.
+  PyTorch is optional, and no trained artifact is included. Inference reports
+  unavailable until compatible weights exist.
+- **Model readiness:** GSE287646 offers transcript-level response evidence for
+  only one intervention protein. It is not a suitable multi-protein GNN
+  training set, so the GNN training endpoint requires at least ten distinct
+  protein IDs and does not train on the imported evidence table automatically.
+
+### Candidate biological targets
+
+These are possible measurable targets to investigate. They are not interchangeable
+labels and none is currently calculated by this application:
+
+| Candidate endpoint | Possible measurement | Interpretation and caveats |
+|---|---|---|
+| Epigenetic clock change | Change in a named DNA-methylation clock estimate from matched pre/post-treatment samples, preferably relative to a control | Record clock/version, tissue or cell type, assay/platform, timepoint, and uncertainty. Horvath, Hannum, and GrimAge are distinct measures; their outputs are not interchangeable. |
+| Senescence-associated response | Change in specified markers such as `CDKN2A`/p16, `CDKN1A`/p21, and a defined SASP panel | Marker expression is context-dependent and individual markers do not alone establish that cells became younger or that senescence was reversed. Define assay, cell type, normalization, and timepoint. |
+| Target engagement / binding | Experimentally measured affinity such as `Kd`, or a reported binding free-energy change `ΔG`, for a specified target and assay | Binding to SIRT1, TERT, Klotho, or a Yamanaka-pathway protein is a mechanistic or target-engagement endpoint—not proof of rejuvenation, safety, or beneficial downstream effects. Record method and conditions; do not treat computational docking scores as measured affinity. |
+| Downstream molecular response | Differential expression or epigenomic changes from matched pre/post-treatment samples | Omics are high-dimensional intermediate outcomes. Record GEO/ArrayExpress accession, sample design, species, tissue, treatment, control, batch, and analysis provenance. Avoid treating correlated expression changes as causal rejuvenation. |
+| Organism-level longevity | A pre-specified lifespan or healthspan effect from a controlled study | Potentially closer to the long-term claim, but highly dependent on organism, dose, environment, study design, and replication. DrugAge annotations are evidence leads, not interchangeable protein-level training labels. |
+
+Before training against any endpoint, define a specific estimand (what change
+the model predicts), measurement unit, direction, timepoint, control/comparator,
+eligible sample types, and evidence-quality rules. Keep endpoint types separate
+or model them explicitly as separate outcomes; do not combine clock deltas,
+gene expression, binding affinity, and lifespan into one unlabeled `outcome`
+score. Validation should respect experimental study and protein grouping, and
+account for matched samples and repeated measurements where applicable.
+
+### Candidate public data sources and their roles
+
+- **RCSB Protein Data Bank (PDB) and AlphaFold Protein Structure Database:**
+  possible sources of experimental or predicted structure inputs. AlphaFold
+  structures are predictions, not experimental outcomes, and neither source
+  alone supplies rejuvenation labels.
+- **GenAge:** a starting point for genes associated with aging/longevity, subject
+  to checking the record's evidence and organism. Association is not evidence
+  that administering a protein is rejuvenating.
+- **DrugAge:** a source of reported lifespan effects for compounds in particular
+  model organisms. It is not automatically a protein-treatment dataset; retain
+  compound, organism, dose, and experimental context.
+- **CellAge:** a source of cellular-senescence gene annotations. An annotation
+  does not itself quantify a treatment effect or validate a rejuvenation claim.
+- **NCBI GEO and ArrayExpress:** repositories for transcriptomic and other
+  omics studies. Usable training examples require relevant treatment/control
+  metadata, sample context, and reproducible processing—not just raw expression
+  matrices. GSE287646 is a stronger first evidence candidate because it has
+  GDF11 and control groups, but it contains only one intervention protein and
+  reports RNA abundance rather than definitive rejuvenation outcomes.
+  GSE332751 is a separate replicative-senescence progression reference, not
+  evidence of protein-treatment efficacy.
+
+For each imported record, preserve source URL/accession, retrieval date, source
+license/terms, organism, tissue or cell type, assay and protocol, treatment and
+control, dose, timepoint, measured value and unit, uncertainty, and review
+status. Check each repository's current access and reuse terms before building
+a public dataset or redistributing derived data.
 
 ### Where a graph model could fit
 
-A future structure-aware model could represent a protein as a graph: nodes
-could represent residues (or atoms), and edges could represent sequence
-neighborhoods or spatial contacts. Node and edge features would need to be
-defined from data that is actually available—for example, amino-acid identity,
-structure-derived geometry, and experimentally measured epigenetic marks or
-states if those become part of the project's evidence.
-
-A GNN could then learn from relationships between local protein structure and
-reviewed experimental outcomes. It should be compared against simpler sequence
-and structure baselines on the same protein-separated validation splits. It is
-worth adopting only if there is sufficient appropriate data, a well-defined
-prediction target, and reproducible evidence that it improves held-out
-performance. A 3D contact graph alone does not model epigenetics.
+The implemented structure-GNN uses amino-acid residue nodes, C-alpha
+coordinates to construct spatial contacts, sequential neighbor edges, and
+distance encodings. It can be trained for one explicitly named endpoint and
+unit, with entire proteins held out for evaluation. This is a working
+architecture scaffold, not evidence that structure predicts rejuvenation. It
+still requires enough reviewed structure-linked experimental labels,
+study-aware evaluation, and comparison against simpler baselines. A 3D contact
+graph alone does not model epigenetics.
 
 The phrase **“mitigation of molecular entropy” is not currently an implemented
-objective or measured outcome**. Before making it part of a model claim, define
-what kind of entropy is meant, how it is measured from an assay or structure,
-and how a predicted change would be validated experimentally. Until then, the
-implemented target is only the supplied rejuvenation-related outcome and
-toxicity labels—not entropy reduction.
+objective or measured outcome**. The candidate endpoints above do not by
+themselves define entropy. Before making an entropy-related model claim, specify
+the physical or information-theoretic quantity, the system and conditions over
+which it is measured, its assay or calculation, and an experimental validation
+protocol. Until then, the implemented target is only the generic supplied
+rejuvenation-related outcome and toxicity labels—not epigenetic-clock change,
+senescence reduction, target affinity, lifespan extension, or entropy reduction.
 
 ## Intended public evidence-to-prediction workflow
 
@@ -409,13 +684,13 @@ scientifically trained public artifact unless one is supplied. Candidate
 generation, curated public data ingestion, and reproducible public model
 releases are future work.
 
-Implementing this workflow safely will require authenticated laboratory
-workspaces, tenant-scoped evidence and predictions, explicit sharing consent,
-review and provenance records, isolated public and lab-specific datasets and
-model versions, and tests that prove one lab cannot access or influence another
-lab's private data. Until that exists, the public service should remain
-prediction-only and laboratory-private feedback must not be collected by this
-application.
+The public prediction workflow first requires curated public data, a versioned
+dataset, and a trained, evaluated model release. The separate lab-private
+workflow additionally requires authenticated laboratory workspaces,
+tenant-scoped evidence and predictions, explicit sharing consent, isolated
+public and lab-specific model versions, and tests that prove one lab cannot
+access or influence another lab's private data. Until those boundaries exist,
+laboratory-private feedback must not be collected by this application.
 
 ## Native engine
 
@@ -456,9 +731,10 @@ docker compose up --build
 ```
 
 The first build can take a while because Docker downloads base images, installs
-Node and Python dependencies, installs native C++ build tools, and compiles the
-Python/C++ extension. Root and frontend `.dockerignore` files exclude local
-environments, dependencies, and generated output from their build contexts.
+Node and Python dependencies, installs native C++ build tools, compiles the
+Python/C++ extension, and downloads and initializes the Neo4j image. Root and
+frontend `.dockerignore` files exclude local environments, dependencies, and
+generated output from their build contexts.
 The backend Dockerfile installs Python dependencies before copying application
 code so those dependencies can be reused from cache on source-only changes.
 
@@ -475,9 +751,23 @@ Research-data writes and model training are disabled by default through
 `ENABLE_RESEARCH_TRAINING`. For trusted local experimentation only, set it to
 `true` in the Compose environment (for example, in your ignored `.env.local`
 file and start with `docker compose --env-file .env.local up --build`). The
-feature flag is enforced by the backend on example, feedback, and training
-write routes; it is not authentication. Never enable it on a publicly reachable
-deployment until authentication and authorization are implemented.
+feature flag is enforced by the backend on example, feedback, evidence-import,
+and training write routes; it is not authentication. Never enable it on a
+publicly reachable deployment until authentication and authorization are
+implemented.
+
+The normal backend image omits PyTorch. To build the optional CPU GNN runtime,
+set `INSTALL_ML_DEPS=true` before building and starting the backend. This
+downloads PyTorch and makes the backend image larger:
+
+```powershell
+$env:INSTALL_ML_DEPS = "true"
+docker compose up --build -d backend
+Remove-Item Env:INSTALL_ML_DEPS
+```
+
+The GNN's active and versioned model artifacts are persisted in the existing
+`modeldata` volume.
 
 GitHub Actions runs a Docker Compose smoke test on pushes and pull requests,
 including checks of the backend root and health endpoints.
@@ -489,6 +779,14 @@ Services:
 - FastAPI documentation: http://localhost:8000/docs
 - Health endpoint: http://localhost:8000/api/v1/health
 - PostgreSQL: localhost:5432
+- Neo4j Browser: http://localhost:7474 (localhost only)
+- Neo4j Bolt: bolt://localhost:7687 (localhost only)
+
+The bundled Neo4j database persists in the `graphdata` Compose volume. The
+backend connects to it by default; set `NEO4J_URI`, `NEO4J_USER`,
+`NEO4J_PASSWORD`, and optionally `NEO4J_DATABASE` in `.env` to use another
+instance. `NEO4J_BROWSER_URL` controls the frontend's Browser link, and
+`NEO4J_BROWSER_PORT`/`NEO4J_BOLT_PORT` control the bundled service's host ports.
 
 The backend root URL (`http://localhost:8000/`) returns API information and
 links to the interactive documentation and health endpoint. Use `/docs` to
@@ -518,21 +816,26 @@ reviewed before it is allowed to influence a future model version.
 
 ## Development roadmap
 
-1. Define measurable rejuvenation-related outcome labels, assay normalization,
-   evidence quality, and data provenance with scientific collaborators.
-2. Add authentication, laboratory workspaces, roles, and audit logging.
-3. Implement tenant-scoped private evidence and explicit, reviewed sharing
+1. Select and define a primary measurable endpoint from the candidate targets
+   above with scientific collaborators; specify controls, units, assay context,
+   timepoint, and evidence-quality rules.
+2. Audit licenses, provenance, coverage, and metadata for appropriate public
+   protein and experimental datasets before ingestion.
+3. Implement a curated import workflow and review process for the new
+   endpoint-typed evidence schema; define endpoint-specific rules and
+   dataset-version releases.
+4. Build a curated public dataset release and baseline with study/protein-aware
+   validation before serving public predictions as scientifically supported.
+5. Add authentication, laboratory workspaces, roles, and audit logging.
+6. Implement tenant-scoped private evidence and explicit, reviewed sharing
    consent; test cross-lab data and model isolation.
-4. Version public and lab-specific datasets and models, with reproducible
+7. Version public and lab-specific datasets and models, with reproducible
    training, rollback, and promotion.
-5. Build curated public evidence ingestion with source provenance and review.
-6. Compare the current sequence baseline with suitable sequence embeddings and
-   structure-aware models on the same protein-separated evaluation.
-7. Implement and validate a GNN only if the graph features, sample size, and
-   held-out results justify it.
-8. Define and measure any molecular-entropy objective before claiming entropy
-   mitigation.
-9. Add explainable candidate generation, uncertainty, out-of-distribution,
-   toxicity, and novelty safeguards.
-10. Add a human-reviewed experimental prioritization workflow and prospective
-    validation.
+8. Compare the sequence baseline and implemented contact-GNN scaffold with
+   suitable embeddings on the same protein/study-aware evaluation once enough
+   structure-linked, reviewed labels exist.
+9. Validate whether the GNN adds value; do not treat the scaffold or its
+   training endpoint as a validated biological predictor.
+10. Define and measure any molecular-entropy objective before claiming entropy
+    mitigation; add explainability, uncertainty, toxicity safeguards, and
+    prospective validation.

@@ -1,5 +1,7 @@
 FROM python:3.11-slim
 
+ARG INSTALL_ML_DEPS=false
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     g++ \
@@ -12,6 +14,8 @@ COPY backend/requirements.txt /app/backend/requirements.txt
 
 WORKDIR /app/backend
 RUN pip install --no-cache-dir -r requirements.txt
+COPY backend/requirements-ml.txt /app/backend/requirements-ml.txt
+RUN if [ "$INSTALL_ML_DEPS" = "true" ]; then pip install --no-cache-dir -r requirements-ml.txt; fi
 
 COPY backend /app/backend
 RUN pip install --no-cache-dir --no-deps -e .

@@ -4,18 +4,23 @@ import os
 import re
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
-from typing import Any
+from enum import Enum
+from typing import Any, Literal
 
 import httpx
 import prolife_engine
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, HttpUrl
 from sqlalchemy.orm import Session
 
 from .db import SessionLocal, init_db, ping_db, upsert_pdb_index, upsert_structure
-from .ml.pipeline import gnn_pipeline
+from .ml.pipeline import (
+    GNNArtifactError,
+    GNNUnavailableError,
+    gnn_pipeline,
+)
 from .ml.sequence_model import (
     MIN_VALIDATION_PROTEINS,
     VALIDATION_FRACTION,
@@ -26,7 +31,7 @@ from .ml.sequence_model import (
     split_examples_by_protein,
     versioned_artifact_path,
 )
-from .models import ModelRun, PdbIndex, Prediction, Structure, TrainingExample
+from .models import EvidenceRecord, ModelRun, PdbIndex, Prediction, Structure, TrainingExample
 
 RCSB_PDB_URL = "https://files.rcsb.org/download/{code}.pdb"
 PDB_ID_RE = re.compile(r"^[A-Za-z0-9]{4}$")
@@ -42,8 +47,36 @@ class ProteinCoords(BaseModel):
     pdb_id: str | None = None
 
 
+class EvidenceEndpointType(str, Enum):
+    EPIGENETIC_CLOCK_DELTA = "epigenetic_clock_delta"
+    SENESCENCE_MARKER = "senescence_marker"
+    BINDING_AFFINITY = "binding_affinity"
+    OMICS_RESPONSE = "omics_response"
+    LIFESPAN_HEALTHSPAN = "lifespan_healthspan"
+    OTHER = "other"
+
+
 class GnnInferRequest(BaseModel):
-    coordinates: list[list[float]] = Field(min_length=1)
+    sequence: str = Field(min_length=2, max_length=1500)
+    coordinates: list[list[float]] = Field(min_length=2, max_length=1500)
+    coordinate_type: Literal["c_alpha"]
+
+
+class GnnTrainingExampleInput(BaseModel):
+    protein_id: str = Field(min_length=1, max_length=32)
+    sequence: str = Field(min_length=2, max_length=1500)
+    coordinates: list[list[float]] = Field(min_length=2, max_length=1500)
+    coordinate_type: Literal["c_alpha"]
+    value: float = Field(allow_inf_nan=False)
+    study_accession: str = Field(min_length=1, max_length=32)
+    source_accession: str = Field(min_length=1, max_length=255)
+
+
+class GnnTrainingRequest(BaseModel):
+    endpoint_type: EvidenceEndpointType
+    endpoint_name: str = Field(min_length=1, max_length=128)
+    unit: str = Field(min_length=1, max_length=64)
+    examples: list[GnnTrainingExampleInput] = Field(min_length=10, max_length=250)
 
 
 class TrainingExampleInput(BaseModel):
@@ -72,9 +105,70 @@ class CandidateRankRequest(BaseModel):
     candidates: list[CandidateInput] = Field(min_length=1)
 
 
+class EvidenceRecordInput(BaseModel):
+    class Config:
+        extra = "forbid"
+
+    protein_id: str | None = Field(default=None, max_length=32)
+    endpoint_type: EvidenceEndpointType
+    endpoint_name: str = Field(min_length=1, max_length=128)
+    value: float = Field(allow_inf_nan=False)
+    unit: str = Field(min_length=1, max_length=64)
+    uncertainty: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    uncertainty_type: str | None = Field(default=None, max_length=64)
+    organism: str | None = Field(default=None, max_length=128)
+    tissue: str | None = Field(default=None, max_length=128)
+    cell_type: str | None = Field(default=None, max_length=128)
+    assay: str | None = Field(default=None, max_length=255)
+    protocol: str | None = None
+    treatment: str | None = Field(default=None, max_length=255)
+    control: str | None = Field(default=None, max_length=255)
+    dose: str | None = Field(default=None, max_length=128)
+    timepoint: str | None = Field(default=None, max_length=128)
+    source_name: str = Field(min_length=1, max_length=128)
+    source_url: HttpUrl
+    study_accession: str | None = Field(default=None, max_length=32)
+    source_accession: str | None = Field(default=None, max_length=255)
+    source_license: str = Field(min_length=1, max_length=255)
+    source_retrieved_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class EvidenceImportRequest(BaseModel):
+    records: list[EvidenceRecordInput] = Field(min_length=1, max_length=250)
+
+
 def _model_data(model: BaseModel) -> dict[str, Any]:
     dump = getattr(model, "model_dump", None)
     return dump() if dump else model.dict()
+
+
+def _evidence_data(row: EvidenceRecord) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "proteinId": row.protein_id,
+        "endpointType": row.endpoint_type,
+        "endpointName": row.endpoint_name,
+        "value": row.value,
+        "unit": row.unit,
+        "uncertainty": row.uncertainty,
+        "uncertaintyType": row.uncertainty_type,
+        "organism": row.organism,
+        "tissue": row.tissue,
+        "cellType": row.cell_type,
+        "assay": row.assay,
+        "protocol": row.protocol,
+        "treatment": row.treatment,
+        "control": row.control,
+        "dose": row.dose,
+        "timepoint": row.timepoint,
+        "sourceName": row.source_name,
+        "sourceUrl": row.source_url,
+        "studyAccession": row.study_accession,
+        "sourceAccession": row.source_accession,
+        "sourceLicense": row.source_license,
+        "sourceRetrievedAt": row.source_retrieved_at.isoformat(),
+        "datasetVersion": row.dataset_version,
+    }
 
 
 @asynccontextmanager
@@ -145,6 +239,7 @@ def health() -> dict[str, Any]:
         "status": status,
         "engine": engine_ok,
         "database": db_ok,
+        "gnn_model": gnn_pipeline.status(),
         "research_training_enabled": RESEARCH_TRAINING_ENABLED,
         "version": "0.1.0",
     }
@@ -263,9 +358,116 @@ def list_structures(limit: int = 50) -> dict[str, Any]:
         session.close()
 
 
+@app.post("/api/v1/evidence/import")
+def import_evidence(payload: EvidenceImportRequest) -> dict[str, Any]:
+    require_research_training_enabled()
+    if any(record.source_retrieved_at.utcoffset() is None for record in payload.records):
+        raise HTTPException(
+            status_code=422,
+            detail="source_retrieved_at must include a timezone.",
+        )
+    session = SessionLocal()
+    try:
+        rows = []
+        for record in payload.records:
+            data = _model_data(record)
+            data["endpoint_type"] = record.endpoint_type.value
+            data["source_url"] = str(record.source_url)
+            rows.append(EvidenceRecord(**data, review_status="draft"))
+        session.add_all(rows)
+        session.commit()
+        return {
+            "imported": len(rows),
+            "review_status": "draft",
+            "record_ids": [row.id for row in rows],
+        }
+    except Exception as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=f"Evidence import was not saved: {exc}") from exc
+    finally:
+        session.close()
+
+
+@app.get("/api/v1/evidence")
+def list_public_evidence(
+    endpoint_type: EvidenceEndpointType | None = None,
+    protein_id: str | None = Query(default=None, min_length=1, max_length=32),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    session = SessionLocal()
+    try:
+        query = session.query(EvidenceRecord).filter(
+            EvidenceRecord.review_status == "released",
+            EvidenceRecord.dataset_version.is_not(None),
+            EvidenceRecord.released_at.is_not(None),
+        )
+        if endpoint_type is not None:
+            query = query.filter(EvidenceRecord.endpoint_type == endpoint_type.value)
+        if protein_id is not None:
+            query = query.filter(EvidenceRecord.protein_id == protein_id)
+        rows = query.order_by(EvidenceRecord.id.asc()).limit(limit).all()
+        return {
+            "records": [_evidence_data(row) for row in rows],
+            "count": len(rows),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Evidence store unavailable: {exc}") from exc
+    finally:
+        session.close()
+
+
+@app.post("/api/v1/research/gdf11/benchmark")
+def run_gdf11_graph_benchmark() -> dict[str, Any]:
+    try:
+        from scripts.benchmark_gdf11_graph import run_benchmark
+
+        return run_benchmark()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        print(f"[pro-life] GSE287646 Neo4j benchmark failed: {exc}")
+        raise HTTPException(
+            status_code=503,
+            detail=f"GSE287646 Neo4j benchmark unavailable: {exc}",
+        ) from exc
+
+
 @app.post("/api/v1/gnn/infer")
 def gnn_infer(payload: GnnInferRequest) -> dict[str, Any]:
-    return gnn_pipeline.infer(payload.coordinates)
+    try:
+        return gnn_pipeline.infer(payload.sequence, payload.coordinates)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except GNNUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except GNNArtifactError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/gnn/status")
+def gnn_status() -> dict[str, Any]:
+    return gnn_pipeline.status()
+
+
+@app.post("/api/v1/gnn/train")
+def train_gnn(payload: GnnTrainingRequest) -> dict[str, Any]:
+    require_research_training_enabled()
+    examples = [_model_data(example) for example in payload.examples]
+    try:
+        for example in examples:
+            gnn_pipeline.coords_to_graph(example["sequence"], example["coordinates"])
+        return gnn_pipeline.train(
+            examples,
+            version=datetime.now(timezone.utc).strftime("contact-gnn-%Y%m%d%H%M%S%f"),
+            endpoint_type=payload.endpoint_type.value,
+            endpoint_name=payload.endpoint_name,
+            unit=payload.unit,
+            seed=VALIDATION_SEED,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except GNNUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.post("/api/v1/training/examples")

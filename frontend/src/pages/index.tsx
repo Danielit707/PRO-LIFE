@@ -5,6 +5,7 @@ import { MetricsOverview } from '../components/metricsOverview';
 import { CoordinateInput } from '../components/coordinateInput';
 import { ApiInspector } from '../components/apiInspector';
 import { MLWorkbench } from '../components/mlWorkbench';
+import { GraphBenchmark } from '../components/graphBenchmark';
 import { AtomRecord, GeometryAnalysis } from '../types';
 import { SAMPLE_STRUCTURES } from '../data/samples';
 import { Cpu } from 'lucide-react';
@@ -156,6 +157,7 @@ export const App: React.FC = () => {
           </div>
         </div>
 
+        <GraphBenchmark />
         <MLWorkbench trainingEnabled={researchTrainingEnabled} />
       </main>
 

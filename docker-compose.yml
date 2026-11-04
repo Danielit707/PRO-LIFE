@@ -6,22 +6,51 @@ services:
     environment:
       - NEXT_PUBLIC_API_URL=http://backend:8000
       - API_PROXY_URL=http://backend:8000
+      - NEXT_PUBLIC_NEO4J_BROWSER_URL=${NEO4J_BROWSER_URL:-http://localhost:7474}
 
   backend:
     build:
       context: .
       dockerfile: backend/Dockerfile
+      args:
+        INSTALL_ML_DEPS: ${INSTALL_ML_DEPS:-false}
     ports:
       - "8000:8000"
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://admin:secretpassword@postgres:5432/pro_life}
       ENABLE_RESEARCH_TRAINING: ${ENABLE_RESEARCH_TRAINING:-false}
+      NEO4J_URI: ${NEO4J_URI:-bolt://neo4j:7687}
+      NEO4J_USER: ${NEO4J_USER:-neo4j}
+      NEO4J_DATABASE: ${NEO4J_DATABASE:-neo4j}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-local-development-only}
     volumes:
       - ./engine_cpp:/app/engine_cpp
       - modeldata:/app/backend/models
     depends_on:
       postgres:
         condition: service_healthy
+
+  neo4j:
+    image: neo4j:5-community
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-local-development-only}
+      NEO4J_server_memory_heap_initial__size: 256m
+      NEO4J_server_memory_heap_max__size: 512m
+    ports:
+      - "127.0.0.1:${NEO4J_BROWSER_PORT:-7474}:7474"
+      - "127.0.0.1:${NEO4J_BOLT_PORT:-7687}:7687"
+    volumes:
+      - graphdata:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "cypher-shell -u neo4j -p \"$${NEO4J_AUTH#neo4j/}\" 'RETURN 1' >/dev/null 2>&1",
+        ]
+      interval: 10s
+      timeout: 30s
+      retries: 12
+      start_period: 120s
 
   postgres:
     image: postgres:16-alpine
@@ -43,3 +72,4 @@ services:
 volumes:
   pgdata:
   modeldata:
+  graphdata:
