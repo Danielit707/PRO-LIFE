@@ -75,6 +75,7 @@ class EvidenceRecord(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     protein_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    intervention_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
     endpoint_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     endpoint_name: Mapped[str] = mapped_column(String(128), nullable=False)
     value: Mapped[float] = mapped_column(Float, nullable=False)

@@ -9,6 +9,7 @@ from app.main import (
     EvidenceEndpointType,
     EvidenceImportRequest,
     EvidenceRecordInput,
+    InterventionMode,
     import_evidence,
     list_public_evidence,
 )
@@ -53,6 +54,14 @@ class EvidenceInputTests(unittest.TestCase):
             EvidenceRecordInput(
                 **valid_evidence(review_status="released", dataset_version="public-1")
             )
+
+    def test_intervention_mode_is_explicit_and_limited_to_supported_modes(self) -> None:
+        record = EvidenceRecordInput(
+            **valid_evidence(intervention_mode="genetic_perturbation")
+        )
+        self.assertEqual(record.intervention_mode, InterventionMode.GENETIC_PERTURBATION)
+        with self.assertRaises(ValidationError):
+            EvidenceRecordInput(**valid_evidence(intervention_mode="unclassified"))
 
 
 class FakeSession:

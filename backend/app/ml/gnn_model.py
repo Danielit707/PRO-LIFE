@@ -384,7 +384,6 @@ class ProteinContactGNN:
         epochs: int,
         target_center: float,
         target_scale: float,
-        cutoff_angstrom: float,
     ) -> dict[str, float]:
         optimizer = torch.optim.Adam(model.parameters(), lr=0.001, weight_decay=1e-4)
         prepared = [

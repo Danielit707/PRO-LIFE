@@ -13,7 +13,7 @@ services:
       context: .
       dockerfile: backend/Dockerfile
       args:
-        INSTALL_ML_DEPS: ${INSTALL_ML_DEPS:-false}
+        INSTALL_ML_DEPS: ${INSTALL_ML_DEPS:-true}
     ports:
       - "8000:8000"
     environment:

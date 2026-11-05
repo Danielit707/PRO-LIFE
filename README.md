@@ -44,14 +44,18 @@ The current application provides:
 - An optional residue-contact GNN implementation with sequence-aligned
   C-alpha inputs, protein-group holdout evaluation, and explicit unavailable
   behavior until a compatible trained artifact exists.
+- An exploratory relation-aware knowledge-graph GNN that trains held-out-sample
+  folds from the Neo4j projection of GSE287646 evidence; it does not produce a
+  saved model or validated new-protein rejuvenation predictions.
 
 The current sequence model is intentionally simple. It uses amino-acid
 composition, sequence length, hydrophobic fraction, and charged-residue fraction.
 It is designed to make the training process inspectable and replaceable, not to
 serve as a validated biological predictor.
 
-The biological targets and public datasets described below are research
-directions, not current model inputs or outputs.
+Except for the explicitly labeled GSE287646 graph experiment below, the
+biological targets and public datasets described here are research directions,
+not current model inputs or outputs.
 
 ## Product vision and data boundaries
 
@@ -298,10 +302,19 @@ POST /api/v1/gnn/train
 ```
 
 Inference returns `503` when no compatible trained artifact exists; it never
-falls back to the sequence baseline or produces a synthetic prediction. GNN
-training is separately gated by `ENABLE_RESEARCH_TRAINING=true`, requires one
-endpoint and unit per request, source/study accessions for every example, and
-at least ten distinct proteins and three independent study/protein groups.
+falls back to the sequence baseline or produces a synthetic prediction. The
+Compose build installs the optional CPU PyTorch runtime by default
+(`INSTALL_ML_DEPS=true`); set it to `false` in `.env` only if you do not need
+GNN training or inference. Installing PyTorch makes the implementation
+executable but does not create trained weights.
+
+The structure-GNN status, inference, and training APIs remain available, but
+the frontend's research panel is now the separate Neo4j knowledge-graph GNN
+benchmark described below. Structure-GNN training remains gated by
+`ENABLE_RESEARCH_TRAINING=true` in `.env` because the route is unauthenticated
+and is intended only for trusted local research. It requires one endpoint and
+unit per request, source/study accessions for every example, at least ten
+distinct proteins, and at least three independent study/protein groups.
 Evaluation holds out entire connected groups before final training; examples
 sharing either a protein or a study are kept in the same partition. The
 endpoint is a research scaffold, not authenticated or scientifically
@@ -314,6 +327,18 @@ coordinates in the request; it does not train directly from `evidence_records`.
 Those records remain drafts and lack the structure-linked, multi-protein labels
 needed for responsible training. Automatically connecting evidence releases to
 GNN training is future work after data compatibility and review rules exist.
+On successful training, the active and versioned PyTorch artifacts are saved to
+the `modeldata` volume and loaded for inference. Rebuild and restart with the ML
+runtime installed, enable the local research gate, and restart the backend to
+use training:
+
+```env
+INSTALL_ML_DEPS=true
+ENABLE_RESEARCH_TRAINING=true
+```
+
+Then run `docker compose up -d --build backend frontend`. Do not enable this
+unauthenticated training route on a network-accessible deployment.
 
 ### Curated evidence foundation
 
@@ -418,6 +443,35 @@ The frontend's **Neo4j graph benchmark** panel runs the same evaluation through
 per-marker results. Each run refreshes the Neo4j projection from the current
 PostgreSQL evidence records before querying graph neighbors.
 
+The **Neo4j knowledge-graph GNN** panel runs a separate supervised,
+relation-aware, two-layer GNN through
+`POST /api/v1/research/gdf11/kg-gnn-benchmark`. It reads the projected graph
+back from Neo4j, uses study/sample/condition/measurement/marker/protein node
+types and their relations, and encodes intervention mode as an explicit feature.
+It trains a fresh model for each leave-one-sample-out fold and compares against
+both the training-mean and Neo4j condition-neighbor baselines. Held-out sample
+measurement values are not model input features or training labels. Fold models
+are discarded after scoring; no production artifact is saved.
+
+This is only a smoke test of graph-GNN training on GSE287646's 16 samples and 80
+normalized transcript measurements. The study has one administered protein
+(GDF11) and no genetic-perturbation examples. Even if its within-study metrics
+improve on the baselines, that does not establish performance on unseen proteins,
+intervention modes, studies, or rejuvenation outcomes. Training and evaluation
+remain exploratory, not a public efficacy score.
+Because it runs unauthenticated training compute, the benchmark also requires
+`ENABLE_RESEARCH_TRAINING=true`; the UI stays disabled while the flag is off.
+Enable it only for trusted local research. The flag is not authentication and
+must remain off on public deployments.
+
+An observed run produced pooled MAE/RMSE of **26,906.95 / 66,584.75** for the
+GNN, compared with **54,555.66 / 91,257.17** for the training-mean baseline
+and **22,443.66 / 58,995.87** for the Neo4j neighbor baseline. Thus the GNN
+improved on the mean baseline but had **19.89% higher MAE** and **12.86% higher
+RMSE** than the simpler neighbor method. Macro-average per-marker improvement
+versus the mean baseline was 25.25% MAE and 10.77% RMSE. The GNN also regressed
+on some markers; do not describe it as outperforming the graph baseline.
+
 Neo4j's browser and Bolt ports bind to localhost. The Compose `graphdata` volume
 persists the bundled Neo4j database across container restarts and rebuilds.
 The benchmark does not store proteins' sequences or structures in Neo4j: the
@@ -459,14 +513,15 @@ reachable from Docker. Its own configured database storage keeps the data
 persistent; the Compose `graphdata` volume applies only to the bundled service.
 Never expose Neo4j ports or credentials to a public network.
 
-Neo4j is the graph database, not the GNN training engine. To train a GNN later,
-we need curated, structure-linked protein outcomes across multiple proteins and
-independent studies. The pipeline would load graph-derived examples/features
-from Neo4j into a trainable ML model, then evaluate on held-out proteins or
-studies. Current GSE287646 data has one intervention protein and transcript
-marker outcomes, so it cannot responsibly train or validate the desired
-protein-rejuvenation GNN. The current benchmark is not suitable for public or
-clinical use.
+Neo4j is the graph database; the backend's PyTorch implementation performs
+GNN training. The knowledge-graph GNN reads the projected Neo4j evidence graph
+and runs exploratory within-study leave-one-sample-out training now. Current
+GSE287646 data has one intervention protein and transcript marker outcomes, so
+it cannot responsibly train or validate a general protein-rejuvenation model.
+A useful model still requires curated outcomes across multiple intervention
+proteins, genetic perturbations, and independent studies, then evaluation on
+held-out proteins or studies. Neither this exploratory GNN nor the neighbor
+benchmark is suitable for public or clinical use.
 
 An initial run on the imported records evaluated 80 measurements from 16
 samples. Pooled MAE was 54,555.66 for the per-marker mean baseline and
@@ -575,6 +630,13 @@ sufficient curated training dataset.
   protein-group holdout evaluation, versioned artifacts, and inference.
   PyTorch is optional, and no trained artifact is included. Inference reports
   unavailable until compatible weights exist.
+- **Neo4j knowledge-graph GNN:** `backend/app/ml/knowledge_graph_gnn.py`
+  implements typed-node, relation-specific message passing for the exploratory
+  GSE287646 leave-one-sample-out benchmark. It trains one temporary model per
+  fold from the Neo4j projection, masks all held-out sample labels, and compares
+  against the training-mean and condition-neighbor baselines. Its current
+  single-study performance is worse than the neighbor baseline; it saves no
+  production artifact and does not generalize to unseen proteins or studies.
 - **Model readiness:** GSE287646 offers transcript-level response evidence for
   only one intervention protein. It is not a suitable multi-protein GNN
   training set, so the GNN training endpoint requires at least ten distinct
@@ -723,7 +785,8 @@ Requirements:
 
 - Docker Desktop with the Linux engine running.
 
-Start the complete stack:
+Start the complete stack (Compose installs CPU PyTorch for the structure and
+knowledge-graph GNNs by default; the first build downloads the ML runtime):
 
 ```powershell
 cd D:\proyects2\pro-life
@@ -756,12 +819,12 @@ and training write routes; it is not authentication. Never enable it on a
 publicly reachable deployment until authentication and authorization are
 implemented.
 
-The normal backend image omits PyTorch. To build the optional CPU GNN runtime,
-set `INSTALL_ML_DEPS=true` before building and starting the backend. This
-downloads PyTorch and makes the backend image larger:
+Compose sets `INSTALL_ML_DEPS=true` by default so the GNN benchmark can run.
+To omit the optional CPU PyTorch runtime and make the backend image smaller,
+set `INSTALL_ML_DEPS=false` in `.env` before building:
 
 ```powershell
-$env:INSTALL_ML_DEPS = "true"
+$env:INSTALL_ML_DEPS = "false"
 docker compose up --build -d backend
 Remove-Item Env:INSTALL_ML_DEPS
 ```
@@ -831,11 +894,12 @@ reviewed before it is allowed to influence a future model version.
    consent; test cross-lab data and model isolation.
 7. Version public and lab-specific datasets and models, with reproducible
    training, rollback, and promotion.
-8. Compare the sequence baseline and implemented contact-GNN scaffold with
-   suitable embeddings on the same protein/study-aware evaluation once enough
-   structure-linked, reviewed labels exist.
-9. Validate whether the GNN adds value; do not treat the scaffold or its
-   training endpoint as a validated biological predictor.
+8. Add independent studies with reviewed outcomes for multiple administered
+   proteins and genetic perturbations; evaluate the knowledge-graph GNN on
+   held-out studies and intervention targets.
+9. Compare the sequence baseline and contact-GNN scaffold with suitable
+   embeddings once enough structure-linked, reviewed labels exist. Do not treat
+   either model's predictions as validated biological evidence.
 10. Define and measure any molecular-entropy objective before claiming entropy
     mitigation; add explainability, uncertainty, toxicity safeguards, and
     prospective validation.

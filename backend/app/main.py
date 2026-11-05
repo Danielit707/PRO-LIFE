@@ -56,6 +56,12 @@ class EvidenceEndpointType(str, Enum):
     OTHER = "other"
 
 
+class InterventionMode(str, Enum):
+    ADMINISTERED_PROTEIN = "administered_protein"
+    GENETIC_PERTURBATION = "genetic_perturbation"
+    CONTROL = "control"
+
+
 class GnnInferRequest(BaseModel):
     sequence: str = Field(min_length=2, max_length=1500)
     coordinates: list[list[float]] = Field(min_length=2, max_length=1500)
@@ -110,6 +116,7 @@ class EvidenceRecordInput(BaseModel):
         extra = "forbid"
 
     protein_id: str | None = Field(default=None, max_length=32)
+    intervention_mode: InterventionMode | None = None
     endpoint_type: EvidenceEndpointType
     endpoint_name: str = Field(min_length=1, max_length=128)
     value: float = Field(allow_inf_nan=False)
@@ -146,6 +153,7 @@ def _evidence_data(row: EvidenceRecord) -> dict[str, Any]:
     return {
         "id": row.id,
         "proteinId": row.protein_id,
+        "interventionMode": row.intervention_mode,
         "endpointType": row.endpoint_type,
         "endpointName": row.endpoint_name,
         "value": row.value,
@@ -372,6 +380,9 @@ def import_evidence(payload: EvidenceImportRequest) -> dict[str, Any]:
         for record in payload.records:
             data = _model_data(record)
             data["endpoint_type"] = record.endpoint_type.value
+            data["intervention_mode"] = (
+                record.intervention_mode.value if record.intervention_mode else None
+            )
             data["source_url"] = str(record.source_url)
             rows.append(EvidenceRecord(**data, review_status="draft"))
         session.add_all(rows)
@@ -429,6 +440,23 @@ def run_gdf11_graph_benchmark() -> dict[str, Any]:
         raise HTTPException(
             status_code=503,
             detail=f"GSE287646 Neo4j benchmark unavailable: {exc}",
+        ) from exc
+
+
+@app.post("/api/v1/research/gdf11/kg-gnn-benchmark")
+def run_gdf11_kg_gnn_benchmark() -> dict[str, Any]:
+    require_research_training_enabled()
+    try:
+        from scripts.benchmark_gdf11_kg_gnn import run_knowledge_graph_gnn_benchmark
+
+        return run_knowledge_graph_gnn_benchmark()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        print(f"[pro-life] GSE287646 Neo4j knowledge-graph GNN failed: {exc}")
+        raise HTTPException(
+            status_code=503,
+            detail=f"GSE287646 Neo4j knowledge-graph GNN unavailable: {exc}",
         ) from exc
 
 

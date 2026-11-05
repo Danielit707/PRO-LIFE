@@ -75,8 +75,10 @@ class Gdf11GeoImportTests(unittest.TestCase):
             self.assertTrue(math.isfinite(float(row["value"])))
             if condition in {"GDF11", "MMC+GDF11"}:
                 self.assertEqual(row["protein_id"], "GDF11")
+                self.assertEqual(row["intervention_mode"], "administered_protein")
             else:
                 self.assertIsNone(row["protein_id"])
+                self.assertEqual(row["intervention_mode"], "control")
             self.assertIn("not a DESeq2 differential-expression result", row["protocol"])
 
     def test_rejects_mismatched_library_name_and_duplicate_gene_rows(self) -> None:

@@ -249,6 +249,9 @@ def build_evidence_records(
             records.append(
                 {
                     "protein_id": protein_id,
+                    "intervention_mode": (
+                        "administered_protein" if gdf11_treated else "control"
+                    ),
                     "endpoint_type": "senescence_marker",
                     "endpoint_name": (
                         f"{symbol} ({description}; {gene_id}, GENCODE v38)"

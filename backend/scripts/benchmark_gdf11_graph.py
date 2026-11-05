@@ -32,22 +32,36 @@ def build_graph_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         endpoint_name = str(record.get("endpoint_name") or "").strip()
         treatment = str(record.get("treatment") or "").strip()
         control = str(record.get("control") or "").strip()
+        protein_id = record.get("protein_id")
+        intervention_mode = record.get("intervention_mode") or (
+            "administered_protein" if protein_id else "control"
+        )
+        if intervention_mode not in {
+            "administered_protein",
+            "genetic_perturbation",
+            "control",
+        }:
+            raise ValueError(f"Unsupported intervention mode: {intervention_mode}.")
         value = float(record["value"])
         if not sample_accession or not endpoint_name or not treatment:
             raise ValueError("Every measurement requires sample, endpoint, and treatment metadata.")
         if not math.isfinite(value):
             raise ValueError(f"Non-finite measurement for {sample_accession}/{endpoint_name}.")
         if sample_accession in sample_conditions and sample_conditions[sample_accession] != (
-            treatment + "\0" + control
+            treatment + "\0" + control + "\0" + intervention_mode
         ):
             raise ValueError(f"Sample {sample_accession} has inconsistent treatment metadata.")
-        sample_conditions[sample_accession] = treatment + "\0" + control
+        sample_conditions[sample_accession] = (
+            treatment + "\0" + control + "\0" + intervention_mode
+        )
         if endpoint_name in sample_markers[sample_accession]:
             raise ValueError(f"Duplicate measurement for {sample_accession}/{endpoint_name}.")
         sample_markers[sample_accession].add(endpoint_name)
 
         condition_identity = json.dumps(
-            [GEO_ACCESSION, treatment, control], ensure_ascii=True, separators=(",", ":")
+            [GEO_ACCESSION, treatment, control, intervention_mode],
+            ensure_ascii=True,
+            separators=(",", ":"),
         )
         condition_key = hashlib.sha256(condition_identity.encode("utf-8")).hexdigest()
         rows.append(
@@ -57,7 +71,8 @@ def build_graph_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "condition_key": condition_key,
                 "treatment": treatment,
                 "control": control,
-                "protein_id": record.get("protein_id"),
+                "protein_id": protein_id,
+                "intervention_mode": intervention_mode,
                 "endpoint_name": endpoint_name,
                 "value": value,
                 "unit": record.get("unit"),
@@ -267,6 +282,7 @@ def _load_database_rows() -> list[dict[str, Any]]:
                 "study_accession": record.study_accession,
                 "source_accession": record.source_accession,
                 "protein_id": record.protein_id,
+                "intervention_mode": record.intervention_mode,
                 "endpoint_name": record.endpoint_name,
                 "value": record.value,
                 "unit": record.unit,
@@ -311,12 +327,18 @@ def _store_graph(driver, rows: list[dict[str, Any]]) -> None:
             SET sample.accession = row.sample_accession,
                 sample.review_status = row.review_status,
                 sample.treatment = row.treatment,
-                sample.control = row.control
+                sample.control = row.control,
+                sample.intervention_mode = row.intervention_mode
             MERGE (study)-[:HAS_SAMPLE]->(sample)
             MERGE (condition:Condition {key: row.condition_key})
             SET condition.study_accession = row.study_accession,
                 condition.treatment = row.treatment,
-                condition.control = row.control
+                condition.control = row.control,
+                condition.intervention_mode = row.intervention_mode
+            WITH row, sample, condition
+            OPTIONAL MATCH (sample)-[old_condition:IN_CONDITION]->(old:Condition)
+            WHERE old.key <> condition.key
+            DELETE old_condition
             MERGE (sample)-[:IN_CONDITION]->(condition)
             MERGE (marker:Marker {name: row.endpoint_name})
             MERGE (measurement:Measurement {
