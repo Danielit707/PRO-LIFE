@@ -1,5 +1,9 @@
 # PRO-LIFE
 
+This project is licensed under the [MIT License](LICENSE). This license
+applies to the project code; third-party dependencies and datasets may have
+their own terms, which should be checked separately.
+
 ![PRO-LIFE main interface](images/main_section.png)
 
 PRO-LIFE is an early research prototype for organizing protein evidence and
@@ -798,8 +802,16 @@ Node and Python dependencies, installs native C++ build tools, compiles the
 Python/C++ extension, and downloads and initializes the Neo4j image. Root and
 frontend `.dockerignore` files exclude local environments, dependencies, and
 generated output from their build contexts.
-The backend Dockerfile installs Python dependencies before copying application
-code so those dependencies can be reused from cache on source-only changes.
+The backend build context excludes frontend assets, documentation, images,
+database files, and tests, none of which it needs. Both Dockerfiles keep npm and
+pip download caches across rebuilds, and the backend installs its C++ extension
+before copying application code so an ordinary Python source change does not
+recompile it. Docker still reuses unchanged image layers automatically.
+
+Use `docker compose up` when you only need to start already-built images. Use
+`docker compose up --build` after changing source or dependencies; the caches
+above make repeated builds faster, but the first CPU PyTorch download is still
+large.
 
 For local development, Compose uses its PostgreSQL service by default. To use a
 Neon database instead, copy `.env.example` to `.env` and replace `DATABASE_URL`

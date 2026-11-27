@@ -16,3 +16,12 @@ ENV
 .env.*
 !.env.example
 pgdata
+docs/
+images/
+frontend/
+database/
+.github/
+backend/tests/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
